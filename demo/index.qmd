@@ -1,0 +1,166 @@
+---
+title: "gputracer: a tiny DEM, a cinematic 3D map"
+subtitle: "Port Phillip and the Dandenongs, rendered live in WebGPU"
+format:
+  html:
+    embed-resources: true
+    page-layout: full
+    toc: true
+    code-fold: true
+---
+
+```{r setup}
+#| include: false
+Sys.setenv(RGL_USE_NULL = "TRUE") # rayshader's rgl dependency is optional here
+library(gputracer)
+library(terra)
+library(sf)
+library(ggplot2)
+```
+
+`gputracer` turns a raster, a polygon layer, or a `ggplot2` plot into a small
+HTML widget. R does the data work; the browser rasterises a height field on the
+GPU as instanced, level-of-detail terrain tiles. No multi-megabyte mesh is
+exported.
+
+## Port Phillip
+
+The fixture is a 869 x 1102 crop of the Mapzen terrain tiles around Melbourne.
+The bay is at sea level; the Dandenongs and the northern ranges rise to about
+600 m. Drag to orbit, right-drag or shift-drag to pan, scroll or pinch to
+zoom, and move the **time-of-day** slider to change the sun. **Play** runs a
+daylight cycle. Use **?** for the full control list, **Full** for fullscreen,
+and **PNG** to save the current view.
+
+```{r}
+#| label: terrain
+#| fig-height: 620
+dem <- terra::rast("data/portphillip_dem_1024.tif")
+gputracer(
+  dem,
+  water_level = 0,
+  exaggeration = 1.2,
+  time_of_day = 18,
+  day_of_year = 355,
+  quality = "balanced",
+  aria_label = "Port Phillip and Melbourne terrain at 6 pm"
+)
+```
+
+At 18:00 the sun is low in the west-north-west; the ranges and the city edge
+throw long shadows across the land, and the bay catches the sky. Move the slider
+to 08:00 for a cool morning or 14:00 for a high, short-shadow noon.
+
+For a whole-island example, see the [Sri Lanka demo](srilanka.html): 8192², streamed height data, and sea around the entire coast.
+
+
+## Detail zoom: the Dandenong Ranges
+
+This fixture is a wider 4096 x 4096 crop of the ranges east of Melbourne at
+Mapzen zoom 13, about 12 m per pixel over a 52 km square. The renderer splits
+it into 128-texel tiles and chooses one of four geometry levels for each tile,
+so the whole block stays interactive while the tiles under the camera resolve
+the ridge and gully detail. Zoom is not capped at a coarse floor: scroll in
+until the forested slopes fill the frame and the nearest tiles promote to finer
+levels automatically.
+
+```{r}
+#| label: detail
+#| fig-height: 700
+detail <- terra::rast("data/dandenong_dem_4096.tif")
+gputracer(
+  detail,
+  max_resolution = 4096,
+  quality = "high",
+  exaggeration = 1.35,
+  water = FALSE,
+  time_of_day = 15,
+  day_of_year = 355,
+  camera = list(
+    yaw = 0.35,
+    pitch = 30,
+    distance = 1.9,
+    target = c(0.5, 0.08, 0.5)
+  ),
+  aria_label = "Dandenong Ranges terrain at twelve metre detail"
+)
+```
+
+The Dandenong block is deliberately wider and denser than the Port Phillip
+overview: it is a 4096-grid covering 52 km, so its embedded height field is
+much larger. The same widget caps the display at a native 5K render target and
+caches the shadow map while the sun is fixed. Drag to orbit, right-drag (or
+shift-drag) to pan, then scroll or pinch all the way into the ridge; the LOD
+selection follows the camera. **PNG** saves the current frame.
+
+## Extruded polygons
+
+The `sf` method rasterises polygons onto a grid, uses one column for height,
+another for fill, and draws borders and labels into the overlay texture. The
+same WebGPU renderer handles the side walls.
+
+```{r}
+#| label: sf
+#| fig-height: 620
+nc <- sf::st_read(system.file("shape/nc.shp", package = "sf"), quiet = TRUE)
+nc$label <- ifelse(nc$BIR74 > 5000, nc$NAME, "")
+gputracer(
+  nc,
+  height_col = "BIR74",
+  fill_col = "SID74",
+  label_col = "label",
+  border_col = "#111111",
+  overlay_resolution = 2048,
+  day_of_year = 172,
+  time_of_day = 12,
+  camera = list(pitch = 42, distance = 1.25),
+  aria_label = "North Carolina counties extruded by birth count"
+)
+```
+
+## A ggplot, without the mesh
+
+For `ggplot2`, `gputracer` calls `rayshader::plot_gg()` once with
+`save_height_matrix = TRUE`, keeps the exact height matrix, and renders the same
+plot to a colour texture at the matching size. Axes and legends are removed:
+they do not make sense on a 3D surface.
+
+```{r}
+#| label: gg
+#| fig-height: 620
+grid <- expand.grid(x = 1:48, y = 1:36)
+grid$z <- with(grid, 300 * exp(-((x - 24)^2 + (y - 18)^2) / 180) +
+                 80 * sin(x / 6) * cos(y / 5))
+p <- ggplot(grid, aes(x, y, fill = z)) +
+  geom_tile() +
+  coord_fixed() +
+  scale_fill_viridis_c()
+gputracer(p, plot_width = 4, plot_height = 3, max_resolution = 256, quality = "high")
+```
+
+## How the widget fits together
+
+R builds a JSON spec: a gzipped, base64-encoded f16 height field, an optional
+PNG overlay, the solar path, camera and style. `htmlwidgets` embeds that spec in
+the page. In the browser, `gputracer.js` decodes it with `DecompressionStream`,
+uploads the height and overlay to WebGPU textures, and rasterises the terrain
+with instanced 128-texel tiles. Each tile picks a geometry level from its
+projected size; shared-edge vertices are stitched so adjacent levels meet
+without cracks. A cached shadow map supplies the sun shadows, and an HDR pass
+is composited to the canvas. The R function is only the data/packaging half;
+the GPU half is JavaScript.
+
+```r
+w <- gputracer(dem, time_of_day = 18)
+w$x$spec$height$encoding   # "f16"
+w$x$spec$height$byteLength # compressed height bytes
+```
+
+The demo is self-contained: the JavaScript, CSS, height matrix, overlay and
+fixture are all in the rendered HTML. WebGPU needs a secure context; if your
+browser refuses `file://`, serve the folder with `quarto preview` or
+`python3 -m http.server` and open the page from `http://localhost:...`.
+
+Data: Mapzen Terrain Tiles via AWS Open Data, CC-BY 4.0. The Port Phillip
+fixture is zoom 11; the Dandenong detail fixture is zoom 13 and covers a wider 52 km block. North Carolina
+shapefile: `sf` package (US Census, public domain).

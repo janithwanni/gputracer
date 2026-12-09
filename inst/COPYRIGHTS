@@ -1,0 +1,10 @@
+gputracer package code: Copyright (c) 2026 Janith Wanni, MIT licence
+(see LICENSE and LICENSE.md).
+
+inst/extdata/portphillip_256.rds
+  A resampled elevation model of Port Phillip and Melbourne, Australia,
+  derived from Mapzen Terrain Tiles via the AWS Open Data registry
+  (https://registry.opendata.aws/terrain-tiles/). Terrain Tiles are
+  distributed under the Creative Commons Attribution 4.0 licence (CC-BY 4.0)
+  and include data from SRTM, GMTED2010, ETOPO1 and other public sources;
+  see https://github.com/tilezen/joerd/blob/master/docs/attribution.md.

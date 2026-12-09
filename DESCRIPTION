@@ -1,0 +1,45 @@
+Package: gputracer
+Title: Interactive 'WebGPU' Terrain and 3D Maps
+Version: 0.1.1
+Authors@R:
+    person("Janith", "Wanniarachchi", email = "janithcwanni@gmail.com",
+           role = c("aut", "cre", "cph"))
+Description: Renders elevation grids as interactive 3D landscapes in the
+    web browser using 'WebGPU' <https://www.w3.org/TR/webgpu/>. R sends a
+    compact compressed height field, a colour overlay and a solar path; the
+    browser builds a level-of-detail terrain mesh on the GPU, casts sun
+    shadows, and lets the reader orbit, zoom and move the sun through the
+    day. Accepts matrices, 'terra' and 'raster' grids, extruded 'sf'
+    polygons, and 'ggplot2' plots (through 'rayshader' height extraction).
+    Output is an 'htmlwidgets' widget for 'Quarto', 'R Markdown' and
+    'Shiny'; large grids can be streamed from a side file instead of being
+    embedded in the page.
+License: MIT + file LICENSE
+Copyright: See inst/COPYRIGHTS for the bundled example data.
+Encoding: UTF-8
+Language: en-GB
+Roxygen: list(markdown = TRUE)
+Depends:
+    R (>= 4.1)
+Imports:
+    htmlwidgets,
+    jsonlite
+Suggests:
+    ggplot2,
+    knitr,
+    magick,
+    png,
+    ragg,
+    raster,
+    rayshader,
+    rmarkdown,
+    sf,
+    shiny,
+    terra,
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
+URL: https://github.com/janithwanni/gputracer,
+    https://janithwanni.github.io/gputracer/
+BugReports: https://github.com/janithwanni/gputracer/issues
+Config/roxygen2/version: 8.1.0
+VignetteBuilder: knitr

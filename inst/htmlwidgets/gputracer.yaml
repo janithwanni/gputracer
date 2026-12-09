@@ -1,0 +1,11 @@
+---
+dependencies:
+  - name: gputracer
+    version: 0.1.1
+    src: htmlwidgets/lib/gputracer
+    script:
+      - sun.js
+      - shaders.js
+      - renderer.js
+    stylesheet:
+      - gputracer.css

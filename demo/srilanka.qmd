@@ -1,0 +1,66 @@
+---
+title: "Sri Lanka, in one WebGPU view"
+subtitle: "The whole island, about 30 m source elevation, 8192² render grid"
+format:
+  html:
+    embed-resources: true
+    page-layout: full
+    toc: false
+    code-fold: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(gputracer)
+```
+
+The island is rendered from SRTM 1-arcsecond elevation (about 30 m source
+pixels), mosaicked over 5° × 5° of the Indian Ocean, resampled to an 8192²
+height grid, and streamed to the browser separately from this page. The same
+raster/LOD renderer handles the whole island at once: 4096 tiles, four
+geometry levels, and a water plane at sea level outside the coast.
+
+```{r}
+#| label: srilanka
+#| fig-width: 12
+#| fig-height: 7.5
+srilanka <- terra::rast("data/sri_lanka_dem_8192.tif")
+
+gputracer(
+  srilanka,
+  height_url = "data/sri_lanka_dem_8192.f16.gz",
+  max_resolution = 8192,
+  quality = "high",
+  water = TRUE,
+  water_level = 0,
+  exaggeration = 0.4,
+  palette = "natural",
+  time_of_day = 12,
+  day_of_year = 355,
+  latitude = 7.8,
+  longitude = 80.7,
+  camera = list(
+    yaw = -0.35, pitch = 28, distance = 0.55,
+    target = c(0.57, 0.025, 0.46)
+  ),
+  background = "#b9c7d2",
+  aria_label = "Sri Lanka rendered as a 3D island in WebGPU"
+)
+```
+
+Drag to orbit, right-drag (or shift-drag) to pan, scroll or pinch all the way
+in to the highlands, and move the sun with the time-of-day slider. **?** lists
+the controls, **Full** opens fullscreen, and **PNG** saves the view. The height
+field is fetched as `data/sri_lanka_dem_8192.f16.gz`
+rather than embedded, so the page stays small enough to load quickly.
+Serve the `demo/` folder over HTTP (for example `python3 -m http.server`)
+so the browser can fetch the height file.
+
+**Data:** Mapzen/AWS Terrain Tiles SRTM mirror, CC-BY 4.0. Highest point in
+this grid: 2,518 m (Pidurutalagala). The sea is a flat plane at 0 m; the
+bathymetry is clamped to a shallow −10 m shelf so the coastline reads cleanly.

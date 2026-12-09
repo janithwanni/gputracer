@@ -1,0 +1,42 @@
+url: https://janithwanni.github.io/gputracer/
+template:
+  bootstrap: 5
+
+navbar:
+  structure:
+    left: [intro, reference, articles, news]
+    right: [search, github]
+
+reference:
+  - title: Render
+    desc: Turn elevation data, polygons or plots into an interactive 3D map.
+    contents:
+      - gputracer
+      - gputracer_example
+  - title: Save and publish
+    contents:
+      - save_gputracer
+      - write_height_asset
+  - title: Shiny
+    contents:
+      - gputracerOutput
+      - gputracerProxy
+  - title: Package
+    contents:
+      - gputracer-package
+
+articles:
+  - title: How-to guides
+    navbar: How-to guides
+    contents:
+      - articles/howto-own-dem
+      - articles/howto-sf
+      - articles/howto-ggplot
+      - articles/howto-sun-camera
+      - articles/howto-publish
+      - articles/howto-shiny
+      - articles/howto-troubleshoot
+  - title: Background
+    navbar: Background
+    contents:
+      - architecture

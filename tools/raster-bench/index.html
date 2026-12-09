@@ -1,0 +1,775 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>gputracer rasterizer benchmark</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #080b12; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #status {
+    position: fixed; left: 10px; top: 10px; color: #cfd6e4;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="status">starting…</div>
+<script>
+/*
+ * Standalone performance spike for a displaced-grid terrain rasterizer.
+ * Not part of the widget. Query parameters:
+ *   grid=4096 tex=4096 w=2560 h=1440 tile=64 msaa=1 shadow=1 frames=30
+ *
+ * The height texture is procedural. The point is to measure the raster path
+ * (vertex texture fetch + fragment normals/AO/shadow + depth/MSAA), not the
+ * R payload or visual fidelity yet.
+ */
+(async function () {
+  "use strict";
+  const _f32 = new Float32Array(1);
+  const _u32 = new Uint32Array(_f32.buffer);
+  const statusEl = document.getElementById("status");
+  const canvas = document.getElementById("c");
+  const q = new URLSearchParams(location.search);
+  const num = (name, fallback) => {
+    const v = Number(q.get(name));
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+  };
+
+  const cfg = {
+    grid: Math.round(num("grid", 4096)),
+    tex: Math.round(num("tex", 4096)),
+    w: Math.round(num("w", 2560)),
+    h: Math.round(num("h", 1440)),
+    tile: Math.round(num("tile", 64)),
+    msaa: Math.round(num("msaa", 1)),
+    shadow: q.get("shadow") !== "0",
+    frames: Math.round(num("frames", 30)),
+    orbit: q.get("orbit") !== "0"
+  };
+
+  function fail(err) {
+    const message = err && err.stack ? err.stack : String(err);
+    window.__bench = { ok: false, error: message, cfg };
+    statusEl.textContent = "ERROR\n" + message;
+    console.error(err);
+  }
+
+  try {
+    if (!navigator.gpu) throw new Error("WebGPU is unavailable");
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) throw new Error("No WebGPU adapter");
+    const device = await adapter.requestDevice();
+    device.lost.then((info) => fail(new Error("Device lost: " + info.reason)));
+
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    const context = canvas.getContext("webgpu");
+    canvas.width = cfg.w;
+    canvas.height = cfg.h;
+    context.configure({ device, format, alphaMode: "opaque" });
+
+    // ---- height field -------------------------------------------------
+    // A 1024² fbm base, bilinearly upsampled to the requested texture size.
+    // Enough structure to exercise vertex fetch and fragment normal lookups.
+    statusEl.textContent = `generating ${cfg.tex}² height field…`;
+    const genStart = performance.now();
+    const heights = buildHeights(cfg.tex);
+    const genMs = performance.now() - genStart;
+
+    const heightTex = device.createTexture({
+      size: [cfg.tex, cfg.tex],
+      format: "r16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    device.queue.writeTexture(
+      { texture: heightTex },
+      heights,
+      { bytesPerRow: cfg.tex * 2, rowsPerImage: cfg.tex },
+      { width: cfg.tex, height: cfg.tex, depthOrArrayLayers: 1 }
+    );
+    const heightView = heightTex.createView();
+
+    const sampler = device.createSampler({
+      magFilter: "linear",
+      minFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
+
+    // ---- geometry -----------------------------------------------------
+    // One small tile mesh, instanced into a grid. Keeps the index buffer tiny
+    // and makes the draw call independent of the terrain size.
+    const T = cfg.tile;
+    const V = T + 1;
+    const tilesPerRow = Math.ceil(cfg.grid / T);
+    const GRID = tilesPerRow * T;             // actual vertex grid after rounding
+    const INSTANCES = tilesPerRow * tilesPerRow;
+    const TRIANGLES = INSTANCES * T * T * 2;
+
+    if (V * V > 65535) throw new Error("tile too large for uint16 indices");
+    const indices = new Uint16Array(T * T * 6);
+    let k = 0;
+    for (let y = 0; y < T; y++) {
+      for (let x = 0; x < T; x++) {
+        const a = y * V + x;
+        const b = a + 1;
+        const c = a + V;
+        const d = c + 1;
+        indices[k++] = a; indices[k++] = c; indices[k++] = b;
+        indices[k++] = b; indices[k++] = c; indices[k++] = d;
+      }
+    }
+    const indexBuffer = device.createBuffer({
+      size: Math.ceil(indices.byteLength / 4) * 4,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(indexBuffer, 0, indices);
+
+    // ---- uniforms -----------------------------------------------------
+    const UNIFORM_BYTES = 240;
+    const uniformBuffer = device.createBuffer({
+      size: UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    const u = new Float32Array(UNIFORM_BYTES / 4);
+
+    const worldAspect = 1.0;
+    const heightScale = 0.28;
+    const screenAspect = cfg.w / cfg.h;
+    const sunDir = normalize3([0.45, 0.55, 0.35]);
+    const sunElev = Math.asin(clamp(sunDir[1], -1, 1)) * 180 / Math.PI;
+
+    const shadowRes = 1024;
+    const shadowSteps = 64;
+    const shadowBasis = makeShadowBasis(sunDir, worldAspect, heightScale);
+
+    // ---- shadow map (computed once: the fixed-sun orbit case) ----------
+    const shadowTex = device.createTexture({
+      size: [shadowRes, shadowRes],
+      format: "r32float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    const shadowStorageView = shadowTex.createView();
+    const shadowSampleView = shadowTex.createView();
+
+    // ---- shaders ------------------------------------------------------
+    const terrainModule = device.createShaderModule({ code: terrainWGSL(T, GRID, tilesPerRow) });
+    const skyModule = device.createShaderModule({ code: skyWGSL() });
+    const shadowModule = device.createShaderModule({ code: shadowWGSL() });
+    for (const [module, label] of [[terrainModule, "terrain"], [skyModule, "sky"], [shadowModule, "shadow"]]) {
+      const info = await module.getCompilationInfo();
+      const errors = (info.messages || []).filter((m) => m.type === "error");
+      if (errors.length) {
+        throw new Error(label + " shader: " + errors.map((e) => "line " + e.lineNum + ": " + e.message).join(" | "));
+      }
+    }
+
+    const terrainBGL = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } }
+    ]});
+    const skyBGL = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
+    ]});
+    const shadowBGL = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "r32float" } }
+    ]});
+
+    const terrainPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [terrainBGL] }),
+      vertex: { module: terrainModule, entryPoint: "vs" },
+      fragment: { module: terrainModule, entryPoint: "fs", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      multisample: { count: cfg.msaa }
+    });
+    const skyPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [skyBGL] }),
+      vertex: { module: skyModule, entryPoint: "skyVs" },
+      fragment: { module: skyModule, entryPoint: "skyFs", targets: [{ format }] },
+      primitive: { topology: "triangle-list" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "always" },
+      multisample: { count: cfg.msaa }
+    });
+    const shadowPipeline = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBGL] }),
+      compute: { module: shadowModule, entryPoint: "shadowPass" }
+    });
+
+    const terrainBG = device.createBindGroup({ layout: terrainBGL, entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 1, resource: heightView },
+      { binding: 2, resource: sampler },
+      { binding: 3, resource: shadowSampleView }
+    ]});
+    const skyBG = device.createBindGroup({ layout: skyBGL, entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } }
+    ]});
+    const shadowBG = device.createBindGroup({ layout: shadowBGL, entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 1, resource: heightView },
+      { binding: 2, resource: sampler },
+      { binding: 3, resource: shadowStorageView }
+    ]});
+
+    // ---- render targets ----------------------------------------------
+    // The MSAA and depth targets are stable across frames; only the canvas
+    // resolve view is fetched per frame.
+    let msaaColorTexture, msaaColorView, depthTexture, depthView;
+    if (cfg.msaa > 1) {
+      msaaColorTexture = device.createTexture({
+        size: [cfg.w, cfg.h], format,
+        sampleCount: cfg.msaa,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT
+      });
+      msaaColorView = msaaColorTexture.createView();
+    }
+    depthTexture = device.createTexture({
+      size: [cfg.w, cfg.h], format: "depth24plus",
+      sampleCount: cfg.msaa,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    depthView = depthTexture.createView();
+
+    // ---- camera -------------------------------------------------------
+    let yaw = 0.7;
+    const pitch = 28 * Math.PI / 180;
+    const distance = 1.55;
+    const target = [0.5, 0.10, 0.5];
+    let eye = [0, 0, 0];
+    let rightV = [1, 0, 0], upV = [0, 1, 0], fwdV = [0, 0, -1];
+
+    function updateCamera() {
+      const cp = Math.cos(pitch);
+      eye = [
+        target[0] + Math.sin(yaw) * cp * distance,
+        target[1] + Math.sin(pitch) * distance,
+        target[2] + Math.cos(yaw) * cp * distance
+      ];
+      fwdV = normalize3(sub3(target, eye));
+      rightV = normalize3(cross3(fwdV, [0, 1, 0]));
+      upV = normalize3(cross3(rightV, fwdV));
+      const proj = perspective(45 * Math.PI / 180, screenAspect, 0.01, 10);
+      const view = lookAt(eye, target, [0, 1, 0]);
+      const vp = multiply4(proj, view);
+
+      u.set(vp, 0);
+      u.set([eye[0], eye[1], eye[2], 1], 16);
+      u.set([rightV[0], rightV[1], rightV[2], 0], 20);
+      u.set([upV[0], upV[1], upV[2], 0], 24);
+      u.set([fwdV[0], fwdV[1], fwdV[2], 0], 28);
+      u.set([sunDir[0], sunDir[1], sunDir[2], 0], 32);
+      u.set([worldAspect, heightScale, cfg.tex, GRID], 36);
+      u.set([sunElev, performance.now() * 0.001, screenAspect, cfg.shadow ? 1 : 0], 40);
+      u.set([shadowBasis.right[0], shadowBasis.right[1], shadowBasis.right[2], shadowBasis.radius], 44);
+      u.set([shadowBasis.up[0], shadowBasis.up[1], shadowBasis.up[2], cfg.shadow ? shadowRes : 0], 48);
+      u.set([shadowBasis.fwd[0], shadowBasis.fwd[1], shadowBasis.fwd[2], shadowBasis.bias], 52);
+      u.set([shadowBasis.center[0], shadowBasis.center[1], shadowBasis.center[2], shadowSteps], 56);
+      device.queue.writeBuffer(uniformBuffer, 0, u);
+    }
+
+    let shadowDirty = cfg.shadow;
+    function render() {
+      updateCamera();
+      const canvasView = context.getCurrentTexture().createView();
+      const encoder = device.createCommandEncoder();
+      if (shadowDirty) {
+        const sp = encoder.beginComputePass();
+        sp.setPipeline(shadowPipeline);
+        sp.setBindGroup(0, shadowBG);
+        sp.dispatchWorkgroups(Math.ceil(shadowRes / 8), Math.ceil(shadowRes / 8));
+        sp.end();
+        shadowDirty = false;
+      }
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: cfg.msaa > 1 ? msaaColorView : canvasView,
+          resolveTarget: cfg.msaa > 1 ? canvasView : undefined,
+          clearValue: { r: 0.02, g: 0.03, b: 0.06, a: 1 },
+          loadOp: "clear",
+          storeOp: cfg.msaa > 1 ? "discard" : "store"
+        }],
+        depthStencilAttachment: {
+          view: depthView,
+          depthClearValue: 1.0,
+          depthLoadOp: "clear",
+          depthStoreOp: "discard"
+        }
+      });
+      pass.setPipeline(skyPipeline);
+      pass.setBindGroup(0, skyBG);
+      pass.draw(3);
+      pass.setPipeline(terrainPipeline);
+      pass.setBindGroup(0, terrainBG);
+      pass.setIndexBuffer(indexBuffer, "uint16");
+      pass.drawIndexed(indices.length, INSTANCES);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    }
+
+    // Compile/upload/shadows first, then warm up and measure.
+    render();
+    await device.queue.onSubmittedWorkDone();
+
+    const configInfo = {
+      grid: GRID, tex: cfg.tex, w: cfg.w, h: cfg.h,
+      tile: T, msaa: cfg.msaa, shadow: cfg.shadow,
+      instances: INSTANCES, triangles: TRIANGLES,
+      genMs: Math.round(genMs), initMs: Math.round(performance.now() - genStart)
+    };
+    statusEl.textContent = "warming up…";
+
+    for (let i = 0; i < 3; i++) {
+      if (cfg.orbit) yaw += 0.02;
+      render();
+      await device.queue.onSubmittedWorkDone();
+    }
+
+    const t0 = performance.now();
+    for (let i = 0; i < cfg.frames; i++) {
+      if (cfg.orbit) yaw += 0.02;
+      render();
+      await device.queue.onSubmittedWorkDone();
+    }
+    const ms = (performance.now() - t0) / cfg.frames;
+    window.__bench = {
+      ok: true,
+      ...configInfo,
+      frames: cfg.frames,
+      msPerFrame: ms,
+      fps: 1000 / ms
+    };
+    statusEl.textContent = `${GRID}² grid, ${cfg.tex}² tex, ${cfg.w}×${cfg.h}, ` +
+      `msaa ${cfg.msaa}: ${ms.toFixed(2)} ms (${(1000 / ms).toFixed(1)} fps)`;
+  } catch (err) {
+    fail(err);
+  }
+
+  // ---------------------------------------------------------------------
+  // Height field generation
+  // ---------------------------------------------------------------------
+  function buildHeights(n) {
+    const BASE = 1024;
+    const base = new Float32Array(BASE * BASE);
+    let lo = Infinity, hi = -Infinity;
+    for (let y = 0; y < BASE; y++) {
+      for (let x = 0; x < BASE; x++) {
+        const u = x / BASE, v = y / BASE;
+        let h = 0, amp = 0.5, freq = 3;
+        for (let o = 0; o < 5; o++) {
+          h += amp * valueNoise(u * freq, v * freq, o);
+          amp *= 0.5;
+          freq *= 2;
+        }
+        base[y * BASE + x] = h;
+        if (h < lo) lo = h;
+        if (h > hi) hi = h;
+      }
+    }
+    const inv = 1 / Math.max(hi - lo, 1e-9);
+    const out = new Uint16Array(n * n);
+    const scale = (BASE - 1) / Math.max(n - 1, 1);
+    for (let y = 0; y < n; y++) {
+      const fy = y * scale;
+      const y0 = Math.floor(fy), y1 = Math.min(y0 + 1, BASE - 1);
+      const ty = fy - y0;
+      for (let x = 0; x < n; x++) {
+        const fx = x * scale;
+        const x0 = Math.floor(fx), x1 = Math.min(x0 + 1, BASE - 1);
+        const tx = fx - x0;
+        const a = base[y0 * BASE + x0], b = base[y0 * BASE + x1];
+        const c = base[y1 * BASE + x0], d = base[y1 * BASE + x1];
+        const h0 = a + (b - a) * tx;
+        const h1 = c + (d - c) * tx;
+        const h = h0 + (h1 - h0) * ty;
+        out[y * n + x] = f32ToHalf(0.03 + 0.94 * clamp((h - lo) * inv, 0, 1));
+      }
+    }
+    return out;
+  }
+
+  function hash2i(x, y) {
+    let h = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  function valueNoise(x, y, seed) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const sx = xf * xf * (3 - 2 * xf);
+    const sy = yf * yf * (3 - 2 * yf);
+    const a = hash2i(xi + seed * 1013, yi + seed * 7919);
+    const b = hash2i(xi + 1 + seed * 1013, yi + seed * 7919);
+    const c = hash2i(xi + seed * 1013, yi + 1 + seed * 7919);
+    const d = hash2i(xi + 1 + seed * 1013, yi + 1 + seed * 7919);
+    const ab = a + (b - a) * sx;
+    const cd = c + (d - c) * sx;
+    return ab + (cd - ab) * sy;
+  }
+
+  function f32ToHalf(val) {
+    _f32[0] = val;
+    const x = _u32[0];
+    let bits = (x >> 16) & 0x8000;
+    let m = (x >> 12) & 0x07ff;
+    const e = (x >> 23) & 0xff;
+    if (e < 103) return bits;
+    if (e > 142) {
+      bits |= 0x7c00;
+      bits |= ((e === 255) ? 0 : 1) & (x & 0x007fffff) ? 1 : 0;
+      return bits;
+    }
+    if (e < 113) {
+      m |= 0x0800;
+      bits |= (m >> (114 - e)) + ((m >> (113 - e)) & 1);
+      return bits;
+    }
+    bits |= ((e - 112) << 10) | (m >> 1);
+    bits += m & 1;
+    return bits;
+  }
+
+  // ---------------------------------------------------------------------
+  // Small math helpers (column-major matrices, WebGPU depth range)
+  // ---------------------------------------------------------------------
+  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+  function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+  function cross3(a, b) {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+  function normalize3(v) {
+    const l = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0] / l, v[1] / l, v[2] / l];
+  }
+  function perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, far / (near - far), -1,
+      0, 0, (far * near) / (near - far), 0
+    ]);
+  }
+  function lookAt(eye, center, up) {
+    const z = normalize3(sub3(eye, center));
+    const x = normalize3(cross3(up, z));
+    const y = cross3(z, x);
+    return new Float32Array([
+      x[0], y[0], z[0], 0,
+      x[1], y[1], z[1], 0,
+      x[2], y[2], z[2], 0,
+      -dot3(x, eye), -dot3(y, eye), -dot3(z, eye), 1
+    ]);
+  }
+  function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function multiply4(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[r] * b[c * 4] +
+          a[4 + r] * b[c * 4 + 1] +
+          a[8 + r] * b[c * 4 + 2] +
+          a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+  function makeShadowBasis(sun, aspect, hs) {
+    const fwd = normalize3([-sun[0], -sun[1], -sun[2]]);
+    const upRef = Math.abs(fwd[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+    const right = normalize3(cross3(upRef, fwd));
+    const up = normalize3(cross3(fwd, right));
+    const center = [aspect / 2, hs * 0.5, 0.5];
+    const radius = Math.sqrt((aspect / 2) ** 2 + 0.25 + (hs / 2) ** 2) * 1.35;
+    return { right, up, fwd, center, radius: Math.max(radius, 0.5), bias: 0.012 };
+  }
+
+  // ---------------------------------------------------------------------
+  // WGSL
+  // ---------------------------------------------------------------------
+  function terrainWGSL(T, GRID, TILES) {
+    const V = T + 1;
+    return `
+struct U {
+  viewProj: mat4x4f,
+  camPos: vec4f,
+  camRight: vec4f,
+  camUp: vec4f,
+  camFwd: vec4f,
+  sunDir: vec4f,
+  grid: vec4f,
+  misc: vec4f,
+  shadowA: vec4f,
+  shadowB: vec4f,
+  shadowC: vec4f,
+  shadowD: vec4f,
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var heightTex: texture_2d<f32>;
+@group(0) @binding(2) var heightSamp: sampler;
+@group(0) @binding(3) var shadowTex: texture_2d<f32>;
+
+const TILE: u32 = ${T}u;
+const VERT: u32 = ${V}u;
+const GRID: u32 = ${GRID}u;
+const TILES: u32 = ${TILES}u;
+
+fn aspect() -> f32 { return u.grid.x; }
+fn heightScale() -> f32 { return u.grid.y; }
+fn texN() -> f32 { return u.grid.z; }
+
+fn sampleH(uv: vec2f) -> f32 {
+  return textureSampleLevel(heightTex, heightSamp, uv, 0.0).r;
+}
+
+fn normalAt(uv: vec2f) -> vec3f {
+  let p = 1.0 / texN();
+  let hl = sampleH(uv - vec2f(p, 0.0));
+  let hr = sampleH(uv + vec2f(p, 0.0));
+  let hu = sampleH(uv - vec2f(0.0, p));
+  let hd = sampleH(uv + vec2f(0.0, p));
+  let dx = (hr - hl) * heightScale() / (2.0 * p * aspect());
+  let dz = (hd - hu) * heightScale() / (2.0 * p);
+  return normalize(vec3f(-dx, 1.0, -dz));
+}
+
+fn skyColor(dir: vec3f) -> vec3f {
+  let up = clamp(dir.y, -1.0, 1.0);
+  let zenith = vec3f(0.10, 0.22, 0.40);
+  let horizon = vec3f(0.55, 0.64, 0.72);
+  let ground = vec3f(0.12, 0.14, 0.16);
+  var base = mix(horizon, zenith, pow(clamp(up, 0.0, 1.0), 0.55));
+  if (up < 0.0) { base = mix(horizon, ground, clamp(-up * 3.0, 0.0, 1.0)); }
+  let sd = max(dot(dir, u.sunDir.xyz), 0.0);
+  let disk = pow(sd, 1800.0) * vec3f(4.0, 3.0, 1.8);
+  let glow = pow(sd, 12.0) * vec3f(0.35, 0.22, 0.11);
+  return base + disk + glow;
+}
+
+fn aces(x: vec3f) -> vec3f {
+  let a = x * (2.51 * x + 0.03);
+  let b = x * (2.43 * x + 0.59) + 0.14;
+  return clamp(a / b, vec3f(0.0), vec3f(1.0));
+}
+
+fn shadowAt(p: vec3f) -> f32 {
+  if (u.shadowB.w < 1.0) { return 1.0; }
+  let d = p - u.shadowD.xyz;
+  let radius = max(u.shadowA.w, 0.001);
+  let sx = dot(d, u.shadowA.xyz) / radius;
+  let sy = dot(d, u.shadowB.xyz) / radius;
+  let depth = dot(d, u.shadowC.xyz) + radius;
+  let uv = vec2f(sx * 0.5 + 0.5, 0.5 - sy * 0.5);
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
+  let res = i32(max(u.shadowB.w, 1.0));
+  let s = textureLoad(shadowTex,
+    vec2i(clamp(vec2i(i32(uv.x * f32(res)), i32(uv.y * f32(res))),
+                vec2i(0), vec2i(res - 1, res - 1))), 0).r;
+  return select(1.0, 0.12, depth > s + u.shadowC.w);
+}
+
+fn ambientOcclusion(uv: vec2f, h0: f32) -> f32 {
+  let e = 1.0 / 72.0;
+  let avg = 0.25 * (
+    sampleH(uv + vec2f(e, 0.0)) +
+    sampleH(uv - vec2f(e, 0.0)) +
+    sampleH(uv + vec2f(0.0, e)) +
+    sampleH(uv - vec2f(0.0, e))
+  );
+  let cavity = clamp((avg - h0) * 3.5, 0.0, 1.0);
+  return 1.0 - 0.55 * cavity;
+}
+
+fn terrainColor(h: f32) -> vec3f {
+  let low = vec3f(0.20, 0.24, 0.16);
+  let mid = vec3f(0.10, 0.20, 0.10);
+  let high = vec3f(0.35, 0.32, 0.28);
+  let snow = vec3f(0.78, 0.80, 0.82);
+  var c = mix(low, mid, smoothstep(0.0, 0.45, h));
+  c = mix(c, high, smoothstep(0.45, 0.78, h));
+  c = mix(c, snow, smoothstep(0.82, 0.95, h));
+  return c;
+}
+
+struct VOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) world: vec3f,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
+  let lx = vi % VERT;
+  let ly = vi / VERT;
+  let tx = ii % TILES;
+  let ty = ii / TILES;
+  let gx = min(tx * TILE + lx, GRID - 1u);
+  let gy = min(ty * TILE + ly, GRID - 1u);
+  let uv = (vec2f(f32(gx), f32(gy)) + 0.5) / f32(GRID);
+  let h = sampleH(uv);
+  let world = vec3f(uv.x * aspect(), h * heightScale(), uv.y);
+  var out: VOut;
+  out.pos = u.viewProj * vec4f(world, 1.0);
+  out.uv = uv;
+  out.world = world;
+  return out;
+}
+
+@fragment
+fn fs(in: VOut) -> @location(0) vec4f {
+  let n = normalAt(in.uv);
+  let h = sampleH(in.uv);
+  let base = terrainColor(h);
+
+  let sunElev = u.misc.x;
+  let sunWarm = smoothstep(-2.0, 18.0, sunElev);
+  let sunColor = mix(vec3f(1.0, 0.38, 0.12), vec3f(1.0, 0.93, 0.78), sunWarm);
+  let sunPower = 2.0 * smoothstep(-3.0, 6.0, sunElev);
+  let wall = smoothstep(0.30, 0.75, n.y);
+  let ndl = max(dot(n, u.sunDir.xyz), 0.0);
+  let shadow = shadowAt(in.world);
+  let ao = ambientOcclusion(in.uv, h);
+  let skyAmb = vec3f(0.20, 0.28, 0.38) * (0.55 + 0.45 * clamp(n.y, 0.0, 1.0));
+  var color = base * (sunColor * ndl * shadow * sunPower + skyAmb * ao) *
+              mix(0.38, 1.0, wall);
+
+  let rayDir = normalize(in.world - u.camPos.xyz);
+  let dist = length(in.world - u.camPos.xyz);
+  let fog = 1.0 - exp(-dist * 0.12);
+  color = mix(color, skyColor(rayDir), fog * 0.55);
+
+  var c = aces(color);
+  c = pow(c, vec3f(1.0 / 2.2));
+  return vec4f(c, 1.0);
+}
+`;
+  }
+
+  function skyWGSL() {
+    return `
+struct U {
+  viewProj: mat4x4f,
+  camPos: vec4f,
+  camRight: vec4f,
+  camUp: vec4f,
+  camFwd: vec4f,
+  sunDir: vec4f,
+  grid: vec4f,
+  misc: vec4f,
+  shadowA: vec4f,
+  shadowB: vec4f,
+  shadowC: vec4f,
+  shadowD: vec4f,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+fn skyColor(dir: vec3f) -> vec3f {
+  let up = clamp(dir.y, -1.0, 1.0);
+  let zenith = vec3f(0.10, 0.22, 0.40);
+  let horizon = vec3f(0.55, 0.64, 0.72);
+  let ground = vec3f(0.12, 0.14, 0.16);
+  var base = mix(horizon, zenith, pow(clamp(up, 0.0, 1.0), 0.55));
+  if (up < 0.0) { base = mix(horizon, ground, clamp(-up * 3.0, 0.0, 1.0)); }
+  let sd = max(dot(dir, u.sunDir.xyz), 0.0);
+  let disk = pow(sd, 1800.0) * vec3f(4.0, 3.0, 1.8);
+  let glow = pow(sd, 12.0) * vec3f(0.35, 0.22, 0.11);
+  return base + disk + glow;
+}
+
+fn aces(x: vec3f) -> vec3f {
+  let a = x * (2.51 * x + 0.03);
+  let b = x * (2.43 * x + 0.59) + 0.14;
+  return clamp(a / b, vec3f(0.0), vec3f(1.0));
+}
+
+struct SkyOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+};
+
+@vertex
+fn skyVs(@builtin(vertex_index) i: u32) -> SkyOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var out: SkyOut;
+  out.pos = vec4f(p[i], 0.0, 1.0);
+  out.uv = p[i] * 0.5 + 0.5;
+  return out;
+}
+
+@fragment
+fn skyFs(in: SkyOut) -> @location(0) vec4f {
+  let ndc = in.uv * 2.0 - 1.0;
+  let tanHalf = tan(radians(45.0) * 0.5);
+  let dir = normalize(u.camFwd.xyz +
+    u.camRight.xyz * ndc.x * tanHalf * u.misc.z +
+    u.camUp.xyz * ndc.y * tanHalf);
+  var c = aces(skyColor(dir));
+  c = pow(c, vec3f(1.0 / 2.2));
+  return vec4f(c, 1.0);
+}
+`;
+  }
+
+  function shadowWGSL() {
+    return `
+struct U {
+  viewProj: mat4x4f,
+  camPos: vec4f,
+  camRight: vec4f,
+  camUp: vec4f,
+  camFwd: vec4f,
+  sunDir: vec4f,
+  grid: vec4f,
+  misc: vec4f,
+  shadowA: vec4f,
+  shadowB: vec4f,
+  shadowC: vec4f,
+  shadowD: vec4f,
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var heightTex: texture_2d<f32>;
+@group(0) @binding(2) var heightSamp: sampler;
+@group(0) @binding(3) var shadowOut: texture_storage_2d<r32float, write>;
+
+fn aspect() -> f32 { return u.grid.x; }
+fn heightScale() -> f32 { return u.grid.y; }
+
+@compute @workgroup_size(8, 8, 1)
+fn shadowPass(@builtin(global_invocation_id) gid: vec3u) {
+  let res = i32(max(u.shadowB.w, 1.0));
+  if (i32(gid.x) >= res || i32(gid.y) >= res) { return; }
+  let ndc = ((vec2f(f32(gid.x), f32(gid.y)) + 0.5) / f32(res)) * 2.0 - 1.0;
+  let radius = u.shadowA.w;
+  let origin = u.shadowD.xyz +
+               u.shadowA.xyz * ndc.x * radius +
+               u.shadowB.xyz * ndc.y * radius -
+               u.shadowC.xyz * radius;
+  let dir = u.shadowC.xyz;
+  let span = radius * 2.0;
+  let steps = i32(u.shadowD.w);
+  var hit = 1000000.0;
+  var t = 0.0;
+  for (var i = 0; i < steps; i = i + 1) {
+    let p = origin + dir * t;
+    let h = textureSampleLevel(heightTex, heightSamp,
+                               vec2f(p.x / aspect(), p.z), 0.0).r * heightScale();
+    if (p.y <= h) { hit = t; break; }
+    t = t + span / f32(steps);
+  }
+  textureStore(shadowOut, vec2i(i32(gid.x), i32(gid.y)), vec4f(hit, 0.0, 0.0, 1.0));
+}
+`;
+  }
+})();
+</script>
+</body>
+</html>
