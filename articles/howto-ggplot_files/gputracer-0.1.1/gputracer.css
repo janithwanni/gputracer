@@ -1,0 +1,224 @@
+.gputracer-widget {
+  position: relative;
+  width: 100%;
+  max-width: 100vw;
+  height: 100%;
+  min-height: 260px;
+  overflow: hidden;
+  background: #0b1020;
+  color: #f4f1e8;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  border-radius: 2px;
+}
+
+.gputracer-widget canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.gputracer-widget canvas:active {
+  cursor: grabbing;
+}
+
+.gputracer-fallback {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.92;
+}
+
+.gputracer-status {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  max-width: min(34rem, calc(100% - 2rem));
+  padding: 0.85rem 1rem;
+  border: 1px solid rgba(244, 241, 232, 0.18);
+  border-radius: 6px;
+  background: rgba(11, 16, 32, 0.88);
+  color: #f4f1e8;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  text-align: center;
+  z-index: 4;
+}
+
+.gputracer-status[hidden] {
+  display: none;
+}
+
+.gputracer-status a {
+  color: #f0c987;
+}
+
+.gputracer-controls {
+  position: absolute;
+  left: 0.7rem;
+  right: 0.7rem;
+  bottom: 0.65rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.7rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid rgba(244, 241, 232, 0.16);
+  border-radius: 6px;
+  background: rgba(8, 12, 24, 0.7);
+  backdrop-filter: blur(7px);
+  color: #f4f1e8;
+  font-size: 0.74rem;
+  z-index: 3;
+}
+
+.gputracer-controls[hidden] {
+  display: none;
+}
+
+.gputracer-controls button {
+  appearance: none;
+  border: 1px solid rgba(244, 241, 232, 0.28);
+  border-radius: 4px;
+  background: rgba(244, 241, 232, 0.08);
+  color: inherit;
+  font: inherit;
+  padding: 0.28rem 0.55rem;
+  cursor: pointer;
+}
+
+.gputracer-controls button:hover {
+  background: rgba(244, 241, 232, 0.16);
+}
+
+.gputracer-controls input[type="range"] {
+  flex: 1 1 9rem;
+  min-width: 6rem;
+  accent-color: #f0c987;
+}
+
+.gputracer-time {
+  min-width: 3.2rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #f0c987;
+}
+
+.gputracer-readout {
+  position: absolute;
+  left: 0.8rem;
+  top: 0.75rem;
+  padding: 0.25rem 0.45rem;
+  border-radius: 4px;
+  background: rgba(8, 12, 24, 0.62);
+  color: #f4f1e8;
+  font-size: 0.72rem;
+  line-height: 1.35;
+  pointer-events: none;
+  white-space: pre;
+  z-index: 2;
+}
+
+.gputracer-debug {
+  position: absolute;
+  right: 0.8rem;
+  top: 0.75rem;
+  padding: 0.25rem 0.45rem;
+  border-radius: 4px;
+  background: rgba(8, 12, 24, 0.62);
+  color: #a8d8c0;
+  font: 0.68rem/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+  pointer-events: none;
+  white-space: pre;
+  z-index: 2;
+}
+
+@media (max-width: 560px) {
+  .gputracer-controls {
+    left: 0.4rem;
+    right: 0.4rem;
+    bottom: 0.4rem;
+    font-size: 0.7rem;
+  }
+
+  .gputracer-readout {
+    display: none;
+  }
+}
+
+.gputracer-toolbar {
+  position: absolute;
+  right: 0.7rem;
+  top: 0.65rem;
+  display: flex;
+  gap: 0.3rem;
+  z-index: 5;
+}
+
+.gputracer-toolbar button {
+  appearance: none;
+  border: 1px solid rgba(244, 241, 232, 0.24);
+  border-radius: 4px;
+  background: rgba(8, 12, 24, 0.66);
+  color: #f4f1e8;
+  font: inherit;
+  font-size: 0.72rem;
+  padding: 0.3rem 0.5rem;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+
+.gputracer-toolbar button:hover {
+  background: rgba(244, 241, 232, 0.15);
+}
+
+.gputracer-toolbar button:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.gputracer-help {
+  position: absolute;
+  right: 0.7rem;
+  top: 2.8rem;
+  width: min(21rem, calc(100% - 1.4rem));
+  padding: 0.8rem 0.9rem;
+  border: 1px solid rgba(244, 241, 232, 0.2);
+  border-radius: 6px;
+  background: rgba(8, 12, 24, 0.94);
+  color: #f4f1e8;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  z-index: 6;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+
+.gputracer-help[hidden] {
+  display: none;
+}
+
+.gputracer-help strong {
+  display: block;
+  margin-bottom: 0.25rem;
+  color: #f0c987;
+}
+
+.gputracer-help div {
+  margin-bottom: 0.4rem;
+}
+
+.gputracer-help button {
+  appearance: none;
+  border: 1px solid rgba(244, 241, 232, 0.28);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0.2rem 0.5rem;
+  cursor: pointer;
+}
